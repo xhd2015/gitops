@@ -1,9 +1,11 @@
 package git
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/xhd2015/gitops/model"
 )
@@ -59,8 +61,16 @@ func GrepLines(dir string, ref string, options *model.GrepLineOptions) (lines ma
 		return
 	}
 
+	// Git still parses options in argv form. Never pass the caller's revision
+	// directly to grep: resolve it to one verified commit OID first.
+	prefix := ""
 	if ref != COMMIT_WORKING {
-		args = append(args, ref)
+		commit, resolveErr := resolveGrepCommit(dir, ref)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		args = append(args, commit)
+		prefix = commit + ":"
 	}
 
 	args = append(args, "--")
@@ -72,7 +82,6 @@ func GrepLines(dir string, ref string, options *model.GrepLineOptions) (lines ma
 		return nil, err
 	}
 
-	prefix := ref + ":"
 	outputLines := splitLinesFilterEmpty(res)
 
 	lines = make(map[string][]int)
@@ -95,4 +104,26 @@ func GrepLines(dir string, ref string, options *model.GrepLineOptions) (lines ma
 		lines[file] = append(lines[file], int(lineNum))
 	}
 	return
+}
+
+// resolveGrepCommit keeps both option parsing and output parsing at a strict
+// boundary. A syntactically valid ref may contain shell metacharacters, so only
+// the verified OID (not the original ref) is passed to the subsequent grep.
+func resolveGrepCommit(dir, ref string) (string, error) {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.IndexFunc(ref, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("invalid grep ref %q", ref)
+	}
+	commit, err := RunGit(dir, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve grep ref %q: %w", ref, err)
+	}
+	// SHA-1 and SHA-256 repositories return 40 and 64 hex digits respectively.
+	// Do not TrimSpace: unexpected extra output must fail closed.
+	if len(commit) != 40 && len(commit) != 64 {
+		return "", fmt.Errorf("resolve grep ref %q: expected a full commit OID", ref)
+	}
+	if _, err := hex.DecodeString(commit); err != nil {
+		return "", fmt.Errorf("resolve grep ref %q: invalid commit OID", ref)
+	}
+	return commit, nil
 }
