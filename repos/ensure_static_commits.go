@@ -142,6 +142,11 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 	result.Phase = "deepen"
 	tips := append([]string{primary}, others...)
 	var deepenErr error
+	// Per-step trace. A deepen that "succeeds" yet leaves history unconnected is
+	// indistinguishable from a failed one in the final message, and the worker
+	// logs are not reachable from where these failures are triaged, so the whole
+	// trace is carried into the error instead of being logged and lost.
+	var trace []string
 	// Start small and grow. A single large --deepen against a big repository
 	// transfers enough history that the connection is routinely cut
 	// ("fatal: early EOF"), so the first step must be one that succeeds:
@@ -181,6 +186,7 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 		if err != nil {
 			return result, err
 		}
+		trace = append(trace, fmt.Sprintf("deepen=%d fetchErr=%v connected=%v", step, deepenErr, ok))
 		if ok {
 			backfillMissingBlobs(ctx, cacheDir, opts.CloneURL, tips, opts.Env, &result)
 			return result, nil
@@ -190,9 +196,9 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 	// identical to a genuinely unrelated commit. Report it when history is still
 	// not connected.
 	if deepenErr != nil {
-		return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after deepen (primary=%s others=%v), deepen failed: %w", primary, others, deepenErr)
+		return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after deepen (primary=%s others=%v steps=[%s]), deepen failed: %w", primary, others, strings.Join(trace, "; "), deepenErr)
 	}
-	return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after unshallow (primary=%s others=%v)", primary, others)
+	return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after unshallow (primary=%s others=%v unshallowErr=%v steps=[%s])", primary, others, unshallowErr, strings.Join(trace, "; "))
 }
 
 // backfillMissingBlobs fetches tip SHAs without blob:none when the bare still
