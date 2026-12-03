@@ -140,11 +140,21 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 	// Deepen works on a full repository too, unlike Unshallow, and each step is
 	// bounded so a genuinely unrelated commit still terminates.
 	result.Phase = "deepen"
+	tips := append([]string{primary}, others...)
+	var deepenErr error
 	for _, step := range []int{500, 5000, 50000} {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
-		_ = FetchFromURL(ctx, cacheDir, opts.CloneURL, URLFetchOptions{
+		// A bare `git fetch --deepen=N <url>` with no refspec only grows the
+		// history of refs the remote already advertises. It never pulls in a
+		// commit that no branch tip points at any more - which is exactly the
+		// case here, since these tips were fetched by SHA. Passing them as the
+		// refspec is what makes the deepen reach them; without it the loop ran
+		// all three steps, learned nothing, and reported "not connected" even
+		// though the fetch itself had succeeded.
+		deepenErr = FetchFromURL(ctx, cacheDir, opts.CloneURL, URLFetchOptions{
+			Refs:         tips,
 			Deepen:       step,
 			NoBlobFilter: true,
 			Env:          opts.Env,
@@ -154,10 +164,15 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 			return result, err
 		}
 		if ok {
-			tips := append([]string{primary}, others...)
 			backfillMissingBlobs(ctx, cacheDir, opts.CloneURL, tips, opts.Env, &result)
 			return result, nil
 		}
+	}
+	// The deepen error used to be discarded, which is how a failed fetch looked
+	// identical to a genuinely unrelated commit. Report it when history is still
+	// not connected.
+	if deepenErr != nil {
+		return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after deepen (primary=%s others=%v), deepen failed: %w", primary, others, deepenErr)
 	}
 	return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after unshallow (primary=%s others=%v)", primary, others)
 }
