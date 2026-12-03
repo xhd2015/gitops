@@ -142,7 +142,13 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 	result.Phase = "deepen"
 	tips := append([]string{primary}, others...)
 	var deepenErr error
-	for _, step := range []int{500, 5000, 50000} {
+	// Start small and grow. A single large --deepen against a big repository
+	// transfers enough history that the connection is routinely cut
+	// ("fatal: early EOF"), so the first step must be one that succeeds:
+	// measured on txn/service, deepen=50 already connects the two tips
+	// (1645 commits) while deepen=500 dies with early EOF. Growing in bounded
+	// steps also keeps a genuinely unrelated commit terminating.
+	for _, step := range []int{50, 200, 1000, 5000, 25000} {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
@@ -153,12 +159,24 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 		// refspec is what makes the deepen reach them; without it the loop ran
 		// all three steps, learned nothing, and reported "not connected" even
 		// though the fetch itself had succeeded.
-		deepenErr = FetchFromURL(ctx, cacheDir, opts.CloneURL, URLFetchOptions{
-			Refs:         tips,
-			Deepen:       step,
-			NoBlobFilter: true,
-			Env:          opts.Env,
-		})
+		// A cut connection ("early EOF") is transient, not a statement about the
+		// repository, so retry the same step before growing. Without this the
+		// whole loop can be spent on one flaky transfer and the report fails
+		// even though the history was only a fetch away.
+		for attempt := 0; attempt < 2; attempt++ {
+			deepenErr = FetchFromURL(ctx, cacheDir, opts.CloneURL, URLFetchOptions{
+				Refs:         tips,
+				Deepen:       step,
+				NoBlobFilter: true,
+				Env:          opts.Env,
+			})
+			if deepenErr == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+		}
 		ok, err = allHistoryConnected(ctx, cacheDir, primary, others)
 		if err != nil {
 			return result, err
