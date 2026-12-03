@@ -130,6 +130,35 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 	if unshallowErr != nil {
 		return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after unshallow (primary=%s others=%v), unshallow failed: %w", primary, others, unshallowErr)
 	}
+	// Unshallow is a no-op when the repository is already full (buildURLFetchArgs
+	// returns nil for a non-shallow repo), yet the connecting history can still be
+	// absent: only tips were ever fetched, so a bare that is "full" for one branch
+	// may not contain the merge base with another. Grow the history explicitly
+	// before giving up, otherwise the same repository fails forever - this is what
+	// stranded app 62 (txn/service) across 135 report versions.
+	//
+	// Deepen works on a full repository too, unlike Unshallow, and each step is
+	// bounded so a genuinely unrelated commit still terminates.
+	result.Phase = "deepen"
+	for _, step := range []int{500, 5000, 50000} {
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		_ = FetchFromURL(ctx, cacheDir, opts.CloneURL, URLFetchOptions{
+			Deepen:       step,
+			NoBlobFilter: true,
+			Env:          opts.Env,
+		})
+		ok, err = allHistoryConnected(ctx, cacheDir, primary, others)
+		if err != nil {
+			return result, err
+		}
+		if ok {
+			tips := append([]string{primary}, others...)
+			backfillMissingBlobs(ctx, cacheDir, opts.CloneURL, tips, opts.Env, &result)
+			return result, nil
+		}
+	}
 	return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after unshallow (primary=%s others=%v)", primary, others)
 }
 
