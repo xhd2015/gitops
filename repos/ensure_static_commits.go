@@ -107,7 +107,13 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 	// One-shot full history + blobs under the flock (NoBlobFilter).
 	// A peer that unshallowed while we waited is handled by the re-check below.
 	result.Phase = "unshallow"
-	_ = FetchFromURL(ctx, cacheDir, opts.CloneURL, URLFetchOptions{
+	// Keep the unshallow error instead of discarding it. When the fetch fails
+	// (network, auth, quota, disk) the connectivity re-check below also fails,
+	// and reporting only "histories not connected after unshallow" hides the
+	// actual cause - which is exactly what stalled this diagnosis. A partial
+	// unshallow can still leave history connected, so a fetch error is not fatal
+	// by itself: it is surfaced only when connectivity still fails.
+	unshallowErr := FetchFromURL(ctx, cacheDir, opts.CloneURL, URLFetchOptions{
 		Unshallow:    true,
 		NoBlobFilter: true,
 		Env:          opts.Env,
@@ -120,6 +126,9 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 		tips := append([]string{primary}, others...)
 		backfillMissingBlobs(ctx, cacheDir, opts.CloneURL, tips, opts.Env, &result)
 		return result, nil
+	}
+	if unshallowErr != nil {
+		return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after unshallow (primary=%s others=%v), unshallow failed: %w", primary, others, unshallowErr)
 	}
 	return result, fmt.Errorf("EnsureStaticBareCommits: histories not connected after unshallow (primary=%s others=%v)", primary, others)
 }
