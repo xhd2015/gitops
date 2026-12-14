@@ -215,7 +215,7 @@ func backfillMissingBlobs(ctx context.Context, cacheDir, cloneURL string, tips [
 		if t == "" || seen[t] {
 			continue
 		}
-		if !commitHasMissingObjects(cacheDir, t) {
+		if !commitHasMissingObjects(ctx, cacheDir, t) {
 			continue
 		}
 		seen[t] = true
@@ -237,7 +237,7 @@ func backfillMissingBlobs(ctx context.Context, cacheDir, cloneURL string, tips [
 	// If still missing after fetch, leave phase as backfill_blobs for metrics;
 	// worktree may still fail — better visible than silent connected.
 	for _, t := range refs {
-		if commitHasMissingObjects(cacheDir, t) {
+		if commitHasMissingObjects(ctx, cacheDir, t) {
 			return
 		}
 	}
@@ -246,13 +246,31 @@ func backfillMissingBlobs(ctx context.Context, cacheDir, cloneURL string, tips [
 	}
 }
 
-func commitHasMissingObjects(cacheDir, commit string) bool {
+// missingProbeTimeout bounds the object-graph walk that decides whether a commit
+// is fully present. rev-list --objects --missing=print walks every reachable
+// object, and on a shallow multi-GB bare it can sit in network I/O for an hour
+// or more. The caller holds the repo flock across this call, so an unbounded
+// probe blocks every peer waiting on the same repo until their context dies —
+// the scheduler then reports "context deadline exceeded" with no hint that the
+// probe is the culprit.
+//
+// This is a liveness guard, not a correctness knob: a probe that cannot finish
+// in time is treated as "objects are missing", which is the conservative answer
+// this function already gives on error.
+const missingProbeTimeout = 10 * time.Second
+
+func commitHasMissingObjects(ctx context.Context, cacheDir, commit string) bool {
 	commit = strings.TrimSpace(commit)
 	if commit == "" {
 		return false
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, missingProbeTimeout)
+	defer cancel()
 	// --missing=print emits "?oid" lines for promisor/absent objects.
-	out, err := gitOutput(cacheDir, "rev-list", "--objects", "--missing=print", commit)
+	out, err := gitOutputWithEnvContext(ctx, cacheDir, nil, nil, "rev-list", "--objects", "--missing=print", commit)
 	if err != nil {
 		return true
 	}

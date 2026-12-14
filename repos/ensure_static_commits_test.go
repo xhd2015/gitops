@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Concurrent static depth-1 fetch + connectivity deepen on one static bare must
@@ -206,4 +207,52 @@ func makeStaticCommitsTestRemote(t *testing.T) (remote, featureHead, masterHead 
 	// Connectivity deepen uses --filter=blob:none; allow it on the test remote.
 	gitTestRun(t, remote, "config", "uploadpack.allowFilter", "true")
 	return remote, featureHead, masterHead
+}
+
+// The object-graph walk behind connectivity must not run unbounded. It holds the
+// repo flock, so a probe stuck in network I/O blocks every peer on that repo
+// until their context dies; the symptom is a fleet of "context deadline
+// exceeded" errors that never name the probe.
+func TestCommitHasMissingObjects_honorsContextCancel(t *testing.T) {
+	remote, head, _ := makeStaticCommitsTestRemote(t)
+	reposRoot := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	cloneURL := "file://" + filepath.ToSlash(remote)
+
+	cacheDir, err := EnsureStaticBareCache(context.Background(), cloneURL, BareCacheOptions{
+		Depth:     1,
+		ReposRoot: reposRoot,
+	})
+	if err != nil {
+		t.Fatalf("ensure static bare: %v", err)
+	}
+	if err := FetchCommits(context.Background(), cacheDir, []string{head}, FetchCommitsOptions{
+		CloneURL: cloneURL,
+	}); err != nil {
+		t.Fatalf("fetch commits: %v", err)
+	}
+
+	// A healthy probe still answers on a complete commit.
+	if commitHasMissingObjects(context.Background(), cacheDir, head) {
+		t.Errorf("complete commit reported missing objects")
+	}
+
+	// An already-cancelled context must fail the probe instead of walking the
+	// graph anyway. "Missing" is the conservative answer on probe failure.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !commitHasMissingObjects(ctx, cacheDir, head) {
+		t.Errorf("cancelled probe must report missing (conservative), got complete")
+	}
+}
+
+// A probe timeout is a liveness guard, so it must be short enough that a stuck
+// repo releases its flock instead of starving the queue behind it.
+func TestCommitHasMissingObjects_probeTimeoutIsBounded(t *testing.T) {
+	if missingProbeTimeout <= 0 {
+		t.Fatalf("missingProbeTimeout must be positive, got %v", missingProbeTimeout)
+	}
+	if missingProbeTimeout > 30*time.Second {
+		t.Fatalf("missingProbeTimeout = %v; too long to protect the repo flock", missingProbeTimeout)
+	}
 }
