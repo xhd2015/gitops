@@ -24,6 +24,10 @@ type EnsureStaticBareCommitsOptions struct {
 	// EnsureConnected is true. Other commitIDs are still fetched for presence.
 	// Empty means all commitIDs except Primary.
 	ConnectTo []string
+
+	// AnchorRefPrefix keeps each fetched commit referenced under that namespace
+	// (see BareCacheOptions.AnchorRefPrefix). Empty preserves legacy behaviour.
+	AnchorRefPrefix string
 }
 
 // EnsureStaticBareCommitsResult reports how the bare was filled.
@@ -32,6 +36,9 @@ type EnsureStaticBareCommitsResult struct {
 	Phase string
 	// LockWait is time spent blocked on the exclusive repo flock before critical section.
 	LockWait time.Duration
+	// StaleLocks lists git lock files a killed git left in the bare that this
+	// call removed before fetching (see RemoveStaleGitLocks).
+	StaleLocks []string
 }
 
 // EnsureStaticBareCommits holds the exclusive repo flock once and:
@@ -70,9 +77,12 @@ func EnsureStaticBareCommits(ctx context.Context, cacheDir string, commitIDs []s
 	}
 	defer releaseRepoLock(lock)
 
+	result.StaleLocks = RemoveStaleGitLocks(cacheDir)
+
 	if err := fetchCommitsLocked(ctx, cacheDir, commitIDs, FetchCommitsOptions{
-		CloneURL: opts.CloneURL,
-		Env:      opts.Env,
+		CloneURL:        opts.CloneURL,
+		Env:             opts.Env,
+		AnchorRefPrefix: opts.AnchorRefPrefix,
 	}); err != nil {
 		return result, err
 	}

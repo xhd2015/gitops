@@ -17,6 +17,49 @@ type BareCacheOptions struct {
 	Auth      *GitAuthConfig
 	Env       map[string]string // optional proxy and other git env vars
 	ReposRoot string            // empty → ReposRoot(); when set, CacheDir uses this root
+
+	// Commit, when non-empty, materializes a static cache by fetching that one
+	// commit instead of cloning the default branch: `git init --bare` +
+	// `git fetch --depth=1 <url> <commit>`. The default-branch clone downloads a
+	// tree the caller never uses when the requested commit is not the tip
+	// (measured on a monorepo: 28.4s/89MB clone+fetch vs 17.1s/72.5MB fetch-only).
+	//
+	// Requires AnchorRefPrefix: the fetched commit needs a ref so HEAD resolves
+	// (bareCacheFullyReady) and so git cannot prune it.
+	Commit string
+
+	// AnchorRefPrefix names the namespace under which fetched commits are
+	// anchored, e.g. "refs/example/" → refs/example/<sha8>. The caller owns the
+	// name; this package has no product knowledge. Empty keeps the legacy path.
+	AnchorRefPrefix string
+
+	// Trace, when set, receives what this package did to the cache (mode, cache
+	// state, stale locks removed) so a caller can log it and label its metrics.
+	// Optional: nil means nothing is recorded.
+	Trace *BareCacheTrace
+}
+
+// BareCacheTrace records how an EnsureStaticBareCache call reached its result.
+type BareCacheTrace struct {
+	// Mode is commit (init + fetch commit), clone (default-branch clone) or
+	// reuse (cache already ready; nothing fetched).
+	Mode string
+	// Cache is cold (materialized this call) or warm (reused).
+	Cache string
+	// StaleLocks lists git lock files a killed git left that were removed.
+	StaleLocks []string
+}
+
+func (t *BareCacheTrace) setMode(mode string) {
+	if t == nil {
+		return
+	}
+	t.Mode = mode
+	if mode == "reuse" {
+		t.Cache = "warm"
+		return
+	}
+	t.Cache = "cold"
 }
 
 // FetchOptions configures bare cache fetch behavior.
@@ -470,6 +513,9 @@ func fetchableBranchRefs(refs []string) []string {
 type FetchCommitsOptions struct {
 	CloneURL string
 	Env      map[string]string
+	// AnchorRefPrefix keeps each fetched commit referenced (see BareCacheOptions);
+	// empty preserves the unanchored legacy behaviour.
+	AnchorRefPrefix string
 }
 
 // FetchCommits deepens a shallow bare cache to include the given commits.
@@ -491,13 +537,21 @@ func FetchCommits(ctx context.Context, cacheDir string, commitIDs []string, opts
 	}
 	defer releaseRepoLock(lock)
 
+	RemoveStaleGitLocks(cacheDir)
 	return fetchCommitsLocked(ctx, cacheDir, commitIDs, o)
 }
 
 // fetchCommitsLocked is the body of FetchCommits; caller must hold the repo flock.
 // Non-reentrant: do not call FetchCommits from under the same flock.
 func fetchCommitsLocked(ctx context.Context, cacheDir string, commitIDs []string, o FetchCommitsOptions) error {
-	if err := ensureBareCacheReadyLocked(cacheDir, nil); err != nil {
+	if o.AnchorRefPrefix != "" {
+		// An anchored bare holds only the commits its caller asked for. The legacy
+		// prepare below fetches origin's refs, i.e. the whole default-branch tip
+		// this mode exists to avoid downloading.
+		if err := ensureAnchoredBareReady(cacheDir, o.AnchorRefPrefix); err != nil {
+			return err
+		}
+	} else if err := ensureBareCacheReadyLocked(cacheDir, nil); err != nil {
 		return err
 	}
 
@@ -524,7 +578,7 @@ func fetchCommitsLocked(ctx context.Context, cacheDir string, commitIDs []string
 		}); err != nil {
 			return err
 		}
-		return nil
+		return anchorFetchedCommits(cacheDir, missing, o.AnchorRefPrefix)
 	}
 
 	// Legacy/sibling path: deepen via configured origin remote.
@@ -532,6 +586,132 @@ func fetchCommitsLocked(ctx context.Context, cacheDir string, commitIDs []string
 		if err := runGitWithEnvContext(ctx, cacheDir, nil, o.Env, "fetch", "--depth=1", "origin", commitID); err != nil {
 			return fmt.Errorf("fetch commit %s: %w", commitID, err)
 		}
+	}
+	return anchorFetchedCommits(cacheDir, missing, o.AnchorRefPrefix)
+}
+
+// resolveCommitInBare resolves a ref/sha to a full commit sha inside cacheDir.
+func resolveCommitInBare(cacheDir, commit string) (string, error) {
+	commit = strings.TrimSpace(commit)
+	if commit == "" {
+		return "", fmt.Errorf("resolve commit: empty")
+	}
+	out, err := gitOutput(cacheDir, "rev-parse", "--verify", commit+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("resolve commit %s: %w", commit, err)
+	}
+	sha := strings.TrimSpace(out)
+	if sha == "" {
+		return "", fmt.Errorf("resolve commit %s: empty", commit)
+	}
+	return sha, nil
+}
+
+// anchorRefName builds the ref a fetched commit is kept under, e.g.
+// ("refs/example/", "<40hex>") → "refs/example/<sha8>".
+func anchorRefName(prefix, sha string) string {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	short := sha
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	return p + short
+}
+
+// firstAnchoredRef returns any ref under prefix, or "" when there is none.
+func firstAnchoredRef(cacheDir, prefix string) string {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	out, err := gitOutput(cacheDir, "for-each-ref", "--format=%(refname)", p)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if ref := strings.TrimSpace(line); ref != "" {
+			return ref
+		}
+	}
+	return ""
+}
+
+// anchorFetchedCommits keeps each fetched commit reachable under
+// AnchorRefPrefix. A shallow fetch of a bare sha writes only FETCH_HEAD: without
+// a ref the commit is unreachable (gc may prune it) and HEAD stays unborn, which
+// bareCacheFullyReady treats as "not prepared".
+func anchorFetchedCommits(cacheDir string, commits []string, prefix string) error {
+	if strings.TrimSpace(prefix) == "" {
+		return nil
+	}
+	for _, commit := range commits {
+		if strings.TrimSpace(commit) == "" {
+			continue
+		}
+		sha, err := resolveCommitInBare(cacheDir, commit)
+		if err != nil {
+			return err
+		}
+		if err := runGit(cacheDir, nil, "update-ref", anchorRefName(prefix, sha), sha); err != nil {
+			return fmt.Errorf("anchor commit %s: %w", sha, err)
+		}
+	}
+	return ensureAnchorHEAD(cacheDir, prefix)
+}
+
+// ensureAnchorHEAD points HEAD at an anchored ref when HEAD does not resolve.
+func ensureAnchorHEAD(cacheDir, prefix string) error {
+	if bareCacheHEADResolves(cacheDir) {
+		return nil
+	}
+	ref := firstAnchoredRef(cacheDir, prefix)
+	if ref == "" {
+		return nil
+	}
+	if err := runGit(cacheDir, nil, "symbolic-ref", "HEAD", ref); err != nil {
+		return fmt.Errorf("point HEAD at %s: %w", ref, err)
+	}
+	return nil
+}
+
+// ensureAnchoredBareReady checks that cacheDir is a bare usable in anchored
+// mode and repairs a missing marker/HEAD from an existing anchor ref. A bare
+// that has no anchor yet is accepted: the caller's fetch below creates one.
+func ensureAnchoredBareReady(cacheDir, prefix string) error {
+	isBare, err := isBareRepository(cacheDir)
+	if err != nil {
+		return fmt.Errorf("anchored static bare missing: %w", err)
+	}
+	if !isBare {
+		return fmt.Errorf("anchored static cache path is not a bare repository: %s", cacheDir)
+	}
+	if bareCacheFullyReady(cacheDir) {
+		return nil
+	}
+	if ref := firstAnchoredRef(cacheDir, prefix); ref != "" {
+		if err := ensureAnchorHEAD(cacheDir, prefix); err != nil {
+			return err
+		}
+		return writeBareCacheReadyMarker(cacheDir)
+	}
+	return nil
+}
+
+// setBareCacheOriginURL records origin for a bare created with `git init --bare`
+// so `git fetch origin`, `remote set-head origin --auto` and worktree lookups
+// behave as they do after a clone.
+func setBareCacheOriginURL(cacheDir, gitURL string) error {
+	if err := runGit(cacheDir, nil, "config", "remote.origin.url", gitURL); err != nil {
+		return fmt.Errorf("set bare cache origin url: %w", err)
 	}
 	return nil
 }

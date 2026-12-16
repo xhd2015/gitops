@@ -193,6 +193,14 @@ func clearStaleWorktree(cacheDir, worktreeDir string) {
 	_ = os.RemoveAll(worktreeDir)
 }
 
+// pruneStaleWorktrees drops registrations whose directory is already gone. A pod
+// killed mid-add leaves those entries behind, and `worktree add` then refuses a
+// fresh path with "missing but already registered" — measured on test as the
+// "add detached worktree" failure class. Cheap, so it runs before every add.
+func pruneStaleWorktrees(cacheDir string) {
+	_ = runGit(cacheDir, nil, "worktree", "prune")
+}
+
 // AddDetachedWorktree creates a detached worktree from a bare cache.
 // It is safe for private (unique-per-caller) paths: a complete worktree
 // (.git present) is left alone (idempotent); incomplete directories are
@@ -216,6 +224,8 @@ func AddDetachedWorktreeContext(ctx context.Context, cacheDir, worktreeDir, ref 
 	if _, err := os.Stat(gitMarker); err == nil {
 		return nil
 	}
+
+	pruneStaleWorktrees(cacheDir)
 
 	// Incomplete path (exists but no .git): drop stale registration and dir.
 	if _, err := os.Stat(worktreeDir); err == nil {
@@ -258,6 +268,8 @@ func AddSparseDetachedWorktreeContext(ctx context.Context, cacheDir, worktreeDir
 	if err := os.MkdirAll(filepath.Dir(worktreeDir), 0o755); err != nil {
 		return fmt.Errorf("create worktree parent dir: %w", err)
 	}
+
+	pruneStaleWorktrees(cacheDir)
 
 	if _, err := os.Stat(worktreeDir); err == nil {
 		clearStaleWorktree(cacheDir, worktreeDir)
