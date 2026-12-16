@@ -183,12 +183,12 @@ func materializeStaticBareByCommitLocked(ctx context.Context, cacheDir, gitURL s
 	if err := setBareCacheOriginFetchConfig(cacheDir); err != nil {
 		return err
 	}
-	if err := FetchFromURL(ctx, cacheDir, gitURL, URLFetchOptions{
-		Refs:  []string{opts.Commit},
-		Depth: 1,
-		Env:   opts.Env,
-	}); err != nil {
-		return err
+	// Fetch through the same auth path the clone uses: cloneURLForGit strips the
+	// token into auth (extraHeader), and FetchFromURL only understands
+	// credentials carried in the URL.
+	if err := runGitWithEnvContext(ctx, cacheDir, auth, opts.Env,
+		"fetch", "--depth=1", gitURL, opts.Commit); err != nil {
+		return fmt.Errorf("fetch commit %s: %s", opts.Commit, auth.maskError(err))
 	}
 	if err := anchorFetchedCommits(cacheDir, []string{opts.Commit}, opts.AnchorRefPrefix); err != nil {
 		return err
